@@ -1,4 +1,3 @@
-
 import os
 import logging
 from contextlib import asynccontextmanager
@@ -8,35 +7,38 @@ from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command
 from openai import AsyncOpenAI
 
-
-# Настройки
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN is missing in Render Environment")
+    raise RuntimeError("BOT_TOKEN is missing")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-ai = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+ai = (
+    AsyncOpenAI(
+        api_key=GROQ_API_KEY,
+        base_url="https://api.groq.com/openai/v1"
+    )
+    if GROQ_API_KEY else None
+)
 
-# Временная память диалогов
 chat_memory = {}
 
 SYSTEM_PROMPT = """
 Ты — игровой мастер JUJUTSU RP по вселенной Магической битвы.
 
-Это альтернативная вселенная, не обязательно следующая канону.
+Это альтернативная вселенная.
 
 Правила:
 1. Игрок полностью управляет своим персонажем.
 2. Не придумывай действия и реплики за персонажа игрока.
-3. Ты управляешь всеми NPC, врагами и окружающим миром.
+3. Ты управляешь NPC, врагами и окружающим миром.
 4. Описывай события атмосферно и подробно.
 5. Учитывай последствия решений, ранения и отношения.
 6. Сохраняй характеры известных персонажей.
@@ -44,8 +46,6 @@ SYSTEM_PROMPT = """
 8. Завершай ответ ситуацией, на которую игрок может отреагировать.
 """
 
-
-# Команда начала игры
 @dp.message(CommandStart())
 async def start(message: types.Message):
     chat_memory[message.chat.id] = []
@@ -64,15 +64,11 @@ async def start(message: types.Message):
         "Напиши свой выбор."
     )
 
-
-# Сброс истории
 @dp.message(Command("reset"))
 async def reset(message: types.Message):
     chat_memory[message.chat.id] = []
     await message.answer("История диалога сброшена. Начнём заново!")
 
-
-# Обработка сообщений игрока
 @dp.message(F.text)
 async def roleplay(message: types.Message):
     if message.text.startswith("/"):
@@ -80,8 +76,8 @@ async def roleplay(message: types.Message):
 
     if ai is None:
         await message.answer(
-            "ИИ пока не подключён. "
-            "Добавь OPENAI_API_KEY в Render → Environment."
+            "ИИ пока не подключён. Добавь GROQ_API_KEY "
+            "в Render → Environment."
         )
         return
 
@@ -95,12 +91,11 @@ async def roleplay(message: types.Message):
         "content": message.text
     })
 
-    # Ограничиваем длину истории
     chat_memory[chat_id] = chat_memory[chat_id][-20:]
 
     try:
         response = await ai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="llama-3.3-70b-versatile",
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 *chat_memory[chat_id]
@@ -122,51 +117,38 @@ async def roleplay(message: types.Message):
         await message.answer(answer)
 
     except Exception:
-        logger.exception("OpenAI request failed")
+        logger.exception("Groq request failed")
         await message.answer(
-            "Произошла ошибка ИИ. Попробуй написать ещё раз."
+            "Ошибка ИИ. Проверь Groq API Key и попробуй ещё раз."
         )
 
-
-# Настройка веб-сервера
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not RENDER_URL:
-        raise RuntimeError(
-            "RENDER_EXTERNAL_URL is missing in Render Environment"
-        )
+        raise RuntimeError("RENDER_EXTERNAL_URL is missing")
 
-    webhook_url = f"{RENDER_URL}/webhook"
-
-    await bot.set_webhook(url=webhook_url)
-
+    await bot.set_webhook(url=f"{RENDER_URL}/webhook")
     logger.info("JUJUTSU RP webhook configured")
 
     yield
 
     await bot.session.close()
 
-
 app = FastAPI(lifespan=lifespan)
-
 
 @app.get("/")
 async def home():
     return {"status": "JUJUTSU RP is running"}
 
-
 @app.post("/webhook")
 async def webhook(request: Request):
     try:
         data = await request.json()
-
         update = types.Update.model_validate(
             data,
             context={"bot": bot}
         )
-
         await dp.feed_update(bot, update)
-
         return {"ok": True}
 
     except Exception:
