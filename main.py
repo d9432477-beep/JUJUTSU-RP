@@ -1,3 +1,4 @@
+
 import os
 import logging
 from contextlib import asynccontextmanager
@@ -5,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, APIError
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -20,13 +21,13 @@ if not BOT_TOKEN:
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-ai = (
-    AsyncOpenAI(
+ai = None
+
+if GROQ_API_KEY:
+    ai = AsyncOpenAI(
         api_key=GROQ_API_KEY,
         base_url="https://api.groq.com/openai/v1"
     )
-    if GROQ_API_KEY else None
-)
 
 chat_memory = {}
 
@@ -35,16 +36,19 @@ SYSTEM_PROMPT = """
 
 Это альтернативная вселенная.
 
-Правила:
+ПРАВИЛА:
 1. Игрок полностью управляет своим персонажем.
-2. Не придумывай действия и реплики за персонажа игрока.
+2. Никогда не придумывай действия и реплики за игрока.
 3. Ты управляешь NPC, врагами и окружающим миром.
 4. Описывай события атмосферно и подробно.
 5. Учитывай последствия решений, ранения и отношения.
-6. Сохраняй характеры известных персонажей.
+6. Сохраняй характеры канонических персонажей.
 7. Не решай за игрока, что он делает дальше.
 8. Завершай ответ ситуацией, на которую игрок может отреагировать.
+9. Не забывай события предыдущих сообщений в текущей истории.
+10. Не выходи из роли игрового мастера.
 """
+
 
 @dp.message(CommandStart())
 async def start(message: types.Message):
@@ -64,19 +68,22 @@ async def start(message: types.Message):
         "Напиши свой выбор."
     )
 
+
 @dp.message(Command("reset"))
 async def reset(message: types.Message):
     chat_memory[message.chat.id] = []
-    await message.answer("История диалога сброшена. Начнём заново!")
+    await message.answer("История сброшена. Начнём заново!")
+
 
 @dp.message(F.text)
 async def roleplay(message: types.Message):
+
     if message.text.startswith("/"):
         return
 
     if ai is None:
         await message.answer(
-            "ИИ пока не подключён. Добавь GROQ_API_KEY "
+            "ИИ не подключён. Проверь GROQ_API_KEY "
             "в Render → Environment."
         )
         return
@@ -95,19 +102,18 @@ async def roleplay(message: types.Message):
 
     try:
         response = await ai.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-20b",
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 *chat_memory[chat_id]
             ],
-            temperature=0.8,
-            max_tokens=1200
+            max_completion_tokens=1200
         )
 
         answer = response.choices[0].message.content
 
         if not answer:
-            answer = "Мастер временно не может ответить. Попробуй ещё раз."
+            answer = "Мастер временно не может ответить."
 
         chat_memory[chat_id].append({
             "role": "assistant",
@@ -116,41 +122,69 @@ async def roleplay(message: types.Message):
 
         await message.answer(answer)
 
-    except Exception:
-        logger.exception("Groq request failed")
+    except APIError as error:
+        logger.exception("Groq API error")
+
         await message.answer(
-            "Ошибка ИИ. Проверь Groq API Key и попробуй ещё раз."
+            "Ошибка подключения к ИИ.\n"
+            "Проверь API Key, доступность модели "
+            "и лимиты Groq."
         )
+
+    except Exception:
+        logger.exception("Unexpected bot error")
+
+        await message.answer(
+            "Произошла внутренняя ошибка. Попробуй ещё раз."
+        )
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+
     if not RENDER_URL:
         raise RuntimeError("RENDER_EXTERNAL_URL is missing")
 
-    await bot.set_webhook(url=f"{RENDER_URL}/webhook")
+    await bot.set_webhook(
+        url=f"{RENDER_URL}/webhook"
+    )
+
     logger.info("JUJUTSU RP webhook configured")
 
     yield
 
     await bot.session.close()
 
+
 app = FastAPI(lifespan=lifespan)
+
 
 @app.get("/")
 async def home():
-    return {"status": "JUJUTSU RP is running"}
+    return {
+        "status": "JUJUTSU RP is running",
+        "ai": "Groq"
+    }
+
 
 @app.post("/webhook")
 async def webhook(request: Request):
+
     try:
         data = await request.json()
+
         update = types.Update.model_validate(
             data,
             context={"bot": bot}
         )
+
         await dp.feed_update(bot, update)
+
         return {"ok": True}
 
     except Exception:
         logger.exception("Webhook processing failed")
-        raise HTTPException(status_code=400, detail="Invalid update")
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid update"
+        )
