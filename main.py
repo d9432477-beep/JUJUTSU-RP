@@ -1,6 +1,8 @@
 
 import os
 import asyncio
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import CommandStart
 from openai import AsyncOpenAI
@@ -16,17 +18,33 @@ ai = AsyncOpenAI(api_key=OPENAI_API_KEY)
 async def start(message: types.Message):
     await message.answer(
         "⚡ JUJUTSU RP ⚡\n\n"
-        "Добро пожаловать в мир магов!\n\n"
+        "Добро пожаловать в альтернативную вселенную "
+        "Магической битвы!\n\n"
         "Выбери персонажа:\n"
         "1. Сатору Годжо\n"
         "2. Рёмен Сукуна\n"
         "3. Юдзи Итадори\n"
-        "4. Создать своего героя\n\n"
-        "Напиши номер персонажа."
+        "4. Создать своего героя"
     )
 
-async def main():
-    await dp.start_polling(bot)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await bot.set_webhook(os.getenv("WEBHOOK_URL"))
+    yield
+    await bot.delete_webhook()
+    await bot.session.close()
 
-if __name__ == "__main__":
-    asyncio.run(main())
+app = FastAPI(lifespan=lifespan)
+
+@app.post("/webhook")
+async def webhook(update: dict):
+    telegram_update = types.Update.model_validate(
+        update, context={"bot": bot}
+    )
+    await dp.feed_update(bot, telegram_update)
+    return {"ok": True}
+
+@app.get("/")
+async def home():
+    return {"status": "JUJUTSU RP is running"}
+
